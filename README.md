@@ -10,6 +10,7 @@
 - Integrates with VSCode's built-in language model capabilities
 - Compatible with standard OpenAI API request/response formats
 - Supports model selection, temperature and tools(MCP) controls
+- Supports `response_format: { type: "json_schema", ... }` via proxy-side validation and one bounded retry
 - Basic request validation and error handling
 
 ## Requirements
@@ -41,9 +42,25 @@ Content-Type: application/json
     }
   ],
   "temperature": number,
-  "stream": boolean
+  "stream": boolean,
+  "response_format": {
+    "type": "json_schema",
+    "json_schema": {
+      "name": "string",
+      "description": "string",
+      "strict": true,
+      "schema": {}
+    }
+  }
 }
 ```
+
+Structured response format notes:
+
+- `response_format.type = "json_schema"` is supported.
+- Support is implemented in the proxy because the VS Code LM API does not expose documented native schema enforcement.
+- The proxy injects a JSON-only instruction, validates the final assistant response against the supplied schema, and retries once if the first attempt is invalid.
+- If the model returns `tool_calls`, tool-calling behavior takes precedence and schema validation is deferred until a later assistant text turn.
 
 Request with OpenAI Python SDK:
 
@@ -79,6 +96,53 @@ Example output:
 {
   "smellies": ["Limburger", "Epoisses", "Roquefort", "Camembert", "Munster"]
 }
+```
+
+Request with structured output:
+
+```json
+{
+  "messages": [
+    {
+      "role": "system",
+      "content": "Answer clearly and shortly."
+    },
+    {
+      "role": "user",
+      "content": "What is a3tk?"
+    }
+  ],
+  "model": "gpt-5-mini",
+  "stream": false,
+  "response_format": {
+    "type": "json_schema",
+    "json_schema": {
+      "name": "ResponseFormat",
+      "description": "Reply with a status and message.",
+      "strict": true,
+      "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": ["input_required", "completed", "error"]
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": ["status", "message"]
+      }
+    }
+  }
+}
+```
+
+Example structured response content:
+
+```json
+{"status":"completed","message":"A3TK is a Python framework for building LLM-powered agents that can use tools and communicate with other agents."}
 ```
 
 ## How to build and package the extension from source

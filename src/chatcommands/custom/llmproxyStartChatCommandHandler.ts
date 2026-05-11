@@ -15,15 +15,24 @@ import {
   formatFinishChunk,
   formatDone,
 } from "../../lib/sseFormatter";
+import {
+  buildStructuredOutputInstruction,
+  buildStructuredOutputRetryInstruction,
+  hasStructuredResponseFormat,
+  ProxyToolCall,
+  resolveStructuredOutput,
+  StructuredOutputAttemptResult,
+  StructuredOutputRetryContext,
+  StructuredResponseFormat,
+  validateResponseFormatShape,
+} from "../../lib/structuredOutput";
 
 import path from "path";
 import {
   LanguageModelChatMessage,
   LanguageModelTextPart,
   LanguageModelToolCallPart,
-  LanguageModelToolResultPart,
 } from "vscode";
-import { Chat } from "openai/resources/index";
 
 const pathToSwaggerUI = path.join(__dirname, "swagger-ui-dist");
 log(`Path to Swagger UI: ${pathToSwaggerUI}`);
@@ -99,13 +108,14 @@ export class LlmproxyStartChatCommandHandler extends ChatCommandHandler {
       model: string;
       messages: Array<{
         role: string;
-        content: string;
-        tool_call_id: string;
-        name: string;
+        content: string | null;
+        tool_call_id?: string;
+        name?: string;
       }>;
       tools: Array<ToolDefinition>;
       temperature?: number;
       stream?: boolean;
+      response_format?: StructuredResponseFormat;
     }
 
     interface ChatCompletionResponse {
@@ -117,7 +127,7 @@ export class LlmproxyStartChatCommandHandler extends ChatCommandHandler {
         message: {
           role: string;
           content: string | null;
-          tool_calls: Array<ToolCall>;
+          tool_calls?: Array<ToolCall>;
         };
         finish_reason: string;
         index: number;
@@ -216,6 +226,22 @@ export class LlmproxyStartChatCommandHandler extends ChatCommandHandler {
                       },
                       temperature: { type: "number" },
                       stream: { type: "boolean" },
+                      response_format: {
+                        type: "object",
+                        properties: {
+                          type: { type: "string", enum: ["json_schema"] },
+                          json_schema: {
+                            type: "object",
+                            required: ["name", "schema"],
+                            properties: {
+                              name: { type: "string" },
+                              description: { type: "string" },
+                              strict: { type: "boolean" },
+                              schema: { type: "object" },
+                            },
+                          },
+                        },
+                      },
                     },
                   },
                 },
@@ -334,6 +360,21 @@ export class LlmproxyStartChatCommandHandler extends ChatCommandHandler {
                   type: "object",
                 },
               },
+              response_format: {
+                type: "object",
+                properties: {
+                  type: { type: "string" },
+                  json_schema: {
+                    type: "object",
+                    properties: {
+                      name: { type: "string" },
+                      description: { type: "string" },
+                      strict: { type: "boolean" },
+                      schema: { type: "object" },
+                    },
+                  },
+                },
+              },
             },
           };
 
@@ -346,15 +387,33 @@ export class LlmproxyStartChatCommandHandler extends ChatCommandHandler {
             return;
           }
 
+          const responseFormatErrors = validateResponseFormatShape(
+            req.body.response_format,
+          );
+          if (responseFormatErrors.length > 0) {
+            res.status(400).json({
+              error: "Invalid request body",
+              details: responseFormatErrors,
+            });
+            return;
+          }
+
           const request: ChatCompletionRequest = req.body;
           let modelInstance = models[0];
 
-          const { prompt, model } = req.body;
+          const structuredResponseFormat = hasStructuredResponseFormat(
+            request.response_format,
+          )
+            ? request.response_format
+            : undefined;
+
+          log("Request:", request);
+
           try {
-            if (model) {
-              const foundModel = models.find((m) => m.id === model);
+            if (request.model) {
+              const foundModel = models.find((m) => m.id === request.model);
               if (!foundModel) {
-                throw new Error(`Model ${model} not found`);
+                throw new Error(`Model ${request.model} not found`);
               }
               modelInstance = foundModel;
             }
@@ -412,6 +471,130 @@ export class LlmproxyStartChatCommandHandler extends ChatCommandHandler {
                 properties: availableTool.function.parameters.properties,
               },
             });
+          }
+
+          if (structuredResponseFormat) {
+            const structuredResult = await resolveStructuredOutput(
+              async (
+                retryContext?: StructuredOutputRetryContext,
+              ): Promise<StructuredOutputAttemptResult> => {
+                const attemptMessages = this.buildStructuredAttemptMessages(
+                  messages,
+                  structuredResponseFormat,
+                  retryContext,
+                );
+                return this.collectModelAttempt(
+                  modelInstance,
+                  attemptMessages,
+                  request,
+                  llmTools,
+                  vsCodeElements.token,
+                );
+              },
+              structuredResponseFormat,
+            );
+
+            if (structuredResult.kind === "error") {
+              res.status(502).json({
+                error: {
+                  message: structuredResult.message,
+                  type: "invalid_response_format",
+                  code: 502,
+                  details: structuredResult.details,
+                },
+              });
+              return;
+            }
+
+            if (request.stream) {
+              res.setHeader("Content-Type", "text/event-stream");
+              res.setHeader("Cache-Control", "no-cache");
+              res.setHeader("Connection", "keep-alive");
+              res.flushHeaders();
+
+              const completionId = generateCompletionId();
+
+              if (structuredResult.kind === "tool_calls") {
+                structuredResult.toolCalls.forEach((toolCall, index) => {
+                  res.write(
+                    formatToolCallChunk(
+                      completionId,
+                      request.model,
+                      {
+                        callId: toolCall.id,
+                        name: toolCall.function.name,
+                        input: JSON.parse(toolCall.function.arguments),
+                      },
+                      index,
+                    ),
+                  );
+                });
+                res.write(
+                  formatFinishChunk(
+                    completionId,
+                    request.model,
+                    "tool_calls",
+                  ),
+                );
+              } else {
+                res.write(
+                  formatTextChunk(
+                    completionId,
+                    request.model,
+                    structuredResult.content,
+                    "assistant",
+                  ),
+                );
+                res.write(
+                  formatFinishChunk(completionId, request.model, "stop"),
+                );
+              }
+
+              res.write(formatDone());
+              res.end();
+              return;
+            }
+
+            let response: ChatCompletionResponse;
+            if (structuredResult.kind === "tool_calls") {
+              response = {
+                id: `chatcmpl-${Date.now()}`,
+                object: "chat.completion",
+                created: Math.floor(Date.now() / 1000),
+                model: request.model,
+                choices: [
+                  {
+                    message: {
+                      role: "assistant",
+                      content: "",
+                      tool_calls: structuredResult.toolCalls,
+                    },
+                    finish_reason: "tool_calls",
+                    index: 0,
+                  },
+                ],
+              };
+            } else {
+              response = {
+                id: `chatcmpl-${Date.now()}`,
+                object: "chat.completion",
+                created: Math.floor(Date.now() / 1000),
+                model: request.model,
+                choices: [
+                  {
+                    message: {
+                      role: "assistant",
+                      content: structuredResult.content,
+                    },
+                    finish_reason: "stop",
+                    index: 0,
+                  },
+                ],
+              };
+            }
+
+            res.json(response);
+            return;
           }
 
           const chatResponse = await modelInstance.sendRequest(
@@ -577,5 +760,83 @@ export class LlmproxyStartChatCommandHandler extends ChatCommandHandler {
    */
   async postProcess(vsCodeElements: VSCodeElements): Promise<string | null> {
     return vsCodeElements.request?.prompt ?? null;
+  }
+
+  private buildStructuredAttemptMessages(
+    messages: LanguageModelChatMessage[],
+    responseFormat: StructuredResponseFormat,
+    retryContext?: StructuredOutputRetryContext,
+  ): LanguageModelChatMessage[] {
+    const attemptMessages = [
+      ...messages,
+      vscode.LanguageModelChatMessage.User(
+        buildStructuredOutputInstruction(responseFormat),
+      ),
+    ];
+
+    if (retryContext) {
+      if (retryContext.previousText.trim()) {
+        attemptMessages.push(
+          vscode.LanguageModelChatMessage.Assistant(retryContext.previousText),
+        );
+      }
+      attemptMessages.push(
+        vscode.LanguageModelChatMessage.User(
+          buildStructuredOutputRetryInstruction(
+            responseFormat,
+            retryContext.issues,
+          ),
+        ),
+      );
+    }
+
+    return attemptMessages;
+  }
+
+  private async collectModelAttempt(
+    modelInstance: vscode.LanguageModelChat,
+    messages: LanguageModelChatMessage[],
+    request: {
+      temperature?: number;
+      stream?: boolean;
+      model: string;
+    },
+    llmTools: vscode.LanguageModelChatTool[],
+    token: vscode.CancellationToken,
+  ): Promise<StructuredOutputAttemptResult> {
+    const chatResponse = await modelInstance.sendRequest(
+      messages,
+      {
+        modelOptions: {
+          temperature: request.temperature,
+          stream: false,
+        },
+        tools: llmTools,
+      },
+      token,
+    );
+
+    let text = "";
+    const toolCalls: ProxyToolCall[] = [];
+
+    for await (const chunk of chatResponse.stream) {
+      if (chunk instanceof LanguageModelTextPart) {
+        text += chunk.value;
+      } else if (chunk instanceof LanguageModelToolCallPart) {
+        toolCalls.push({
+          id: chunk.callId,
+          type: "function",
+          function: {
+            name: chunk.name,
+            arguments: JSON.stringify(chunk.input),
+          },
+        });
+      }
+    }
+
+    return {
+      text,
+      toolCalls,
+    };
   }
 }

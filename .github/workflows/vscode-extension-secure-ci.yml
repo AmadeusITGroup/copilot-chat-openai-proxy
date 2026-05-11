@@ -67,9 +67,21 @@ jobs:
           scan-ref: .
           format: "sarif"
           output: "trivy-results.sarif"
-      - name: Upload Trivy scan results to GitHub Security tab
-        uses: github/codeql-action/upload-sarif@v3
+
+      - name: Check Trivy SARIF exists
+        id: trivy_sarif
         if: always()
+        shell: bash
+        run: |
+          if [ -f "trivy-results.sarif" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload Trivy scan results to GitHub Security tab
+        uses: github/codeql-action/upload-sarif@v4
+        if: always() && steps.trivy_sarif.outputs.exists == 'true'
         with:
           sarif_file: "trivy-results.sarif"
 
@@ -200,7 +212,7 @@ jobs:
           fi
 
       - name: Switch to production .vscodeignore for packaging
-        if: matrix.node-version == ${{ env.NODE_VERSION }}
+        if: ${{ matrix.node-version == env.NODE_VERSION }}
         shell: bash
         run: |
           echo "🔄 Switching to production .vscodeignore for VSIX packaging..."
@@ -220,7 +232,7 @@ jobs:
           fi
 
       - name: Package extension
-        if: matrix.node-version == ${{ env.NODE_VERSION }}
+        if: ${{ matrix.node-version == env.NODE_VERSION }}
         shell: bash
         run: |
           npm install -g @vscode/vsce
@@ -234,7 +246,7 @@ jobs:
           fi
 
       - name: Restore original .vscodeignore after packaging
-        if: matrix.node-version == ${{ env.NODE_VERSION }}
+        if: ${{ matrix.node-version == env.NODE_VERSION }}
         shell: bash
         run: |
           # Restore the original .vscodeignore if backup exists
@@ -245,7 +257,7 @@ jobs:
           fi
 
       - name: Validate VSIX package
-        if: matrix.node-version == ${{ env.NODE_VERSION }}
+        if: ${{ matrix.node-version == env.NODE_VERSION }}
         shell: bash
         run: |
           # Extract and validate package contents
@@ -257,7 +269,7 @@ jobs:
           fi
 
       - name: Upload extension artifacts
-        if: matrix.node-version == ${{ env.NODE_VERSION }}
+        if: ${{ matrix.node-version == env.NODE_VERSION }}
         uses: actions/upload-artifact@v4
         with:
           name: vsix-${{ matrix.os }}-node${{ matrix.node-version }}
